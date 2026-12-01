@@ -1176,6 +1176,9 @@ export class ParentPortalService {
           googlePayId: true,
           phonePeId: true,
           upiQrId: true,
+          razorpayEnabled: true,
+          razorpayIsTestMode: true,
+          razorpayKeyId: true,
         },
       }),
       this.prisma.invoiceItem.findMany({
@@ -1802,6 +1805,196 @@ export class ParentPortalService {
 
   async payInvoice(userId: string, studentId: string, invoiceId: string, data: any) {
     return this.verifyPayment(userId, studentId, { ...data, invoiceId });
+  }
+
+  /**
+   * Create a Razorpay order using the student's school tenant Razorpay credentials.
+   * Strictly isolated per school tenant so funds credit directly to the school's Razorpay account.
+   */
+  async createRazorpayOrder(
+    userId: string,
+    studentId: string,
+    data: {
+      opportunityId?: string;
+      itemAmounts?: { id: string; amount: number }[];
+      items?: { oliId: string; productId: string; amount: number }[];
+    },
+  ) {
+    const student = await this.verifyOwnership(userId, studentId);
+
+    const billingSummary = await this.billingService.getStudentById(student.id);
+    const openOppId = data.opportunityId || billingSummary.account?.opportunities?.[0]?.id;
+    if (!openOppId) {
+      throw new NotFoundException('Active fee statement not found for this student.');
+    }
+
+    let itemsToPay: { oliId: string; productId: string; amount: number }[] = [];
+
+    if (Array.isArray(data.items) && data.items.length > 0) {
+      itemsToPay = data.items.map((it) => ({
+        oliId: it.oliId,
+        productId: it.productId,
+        amount: Number(it.amount),
+      }));
+    } else if (Array.isArray(data.itemAmounts) && data.itemAmounts.length > 0) {
+      const opp = await this.prisma.opportunity.findFirst({
+        where: { id: openOppId, studentId: student.id, tenantId: student.tenantId },
+        include: { opportunityLineItems: { include: { product: true } } },
+      });
+      if (!opp) {
+        throw new NotFoundException('Student fee record not found.');
+      }
+      const oliMap = new Map<string, string>();
+      for (const oli of opp.opportunityLineItems) {
+        oliMap.set(oli.id, oli.productId);
+      }
+
+      for (const entry of data.itemAmounts) {
+        const amt = Number(entry.amount);
+        if (!entry.id || isNaN(amt) || amt <= 0) {
+          throw new BadRequestException(`Invalid payment amount for item ${entry.id || 'unknown'}.`);
+        }
+        const productId = entry.id === 'PREV_YEAR_DUE_CF'
+          ? 'PREV_YEAR_DUE_CF'
+          : (oliMap.get(entry.id) || entry.id);
+        itemsToPay.push({
+          oliId: entry.id,
+          productId,
+          amount: amt,
+        });
+      }
+    } else {
+      throw new BadRequestException('Please select at least one fee item to pay.');
+    }
+
+    const orderResult = await this.billingService.createRazorpayFeeOrder(
+      student.tenantId,
+      openOppId,
+      student.id,
+      itemsToPay,
+    );
+
+    await this.logAction(userId, student.tenantId, 'FEE_PAYMENT_INITIATED', 'PaymentOrder', orderResult.orderId, {
+      studentId: student.id,
+      orderId: orderResult.orderId,
+      amount: orderResult.amount,
+      status: 'PENDING',
+      method: 'RAZORPAY',
+      items: itemsToPay,
+      timestamp: new Date().toISOString(),
+    });
+
+    return {
+      ...orderResult,
+      opportunityId: openOppId,
+      items: itemsToPay,
+    };
+  }
+
+  /**
+   * Verify Razorpay payment signature using the school tenant's encrypted Key Secret
+   * and atomically credit/record the fee payment in the student's ledger.
+   */
+  async verifyRazorpayPayment(
+    userId: string,
+    studentId: string,
+    data: {
+      opportunityId: string;
+      items: { oliId: string; productId: string; amount: number; name?: string }[];
+      razorpay_order_id: string;
+      razorpay_payment_id: string;
+      razorpay_signature: string;
+    },
+  ) {
+    const student = await this.verifyOwnership(userId, studentId);
+
+    const verifyResult = await this.billingService.verifyRazorpayFeePayment(
+      student.tenantId,
+      data.opportunityId,
+      student.id,
+      data.items,
+      data.razorpay_order_id,
+      data.razorpay_payment_id,
+      data.razorpay_signature,
+    );
+
+    this.invalidateCache(userId);
+
+    const invoice = verifyResult.invoiceId
+      ? await this.prisma.invoice.findUnique({
+          where: { id: verifyResult.invoiceId },
+          include: { invoiceItems: true },
+        })
+      : null;
+
+    if (!verifyResult.alreadyProcessed) {
+      const totalPaid = (data.items || []).reduce((sum, i) => sum + Number(i.amount || 0), 0);
+      await this.logAction(userId, student.tenantId, 'FEE_PAYMENT', 'Invoice', verifyResult.invoiceId, {
+        studentId: student.id,
+        transactionId: data.razorpay_payment_id,
+        orderId: data.razorpay_order_id,
+        amount: totalPaid,
+        method: 'RAZORPAY',
+        status: 'SUCCESS',
+      });
+
+      const parent = await this.getParentProfile(userId);
+      await this.createNotification(
+        parent.userId,
+        'Fee Payment Successful',
+        `Payment of ₹${totalPaid.toLocaleString('en-IN')} confirmed via Razorpay for ${student.user?.name || 'Student'}. Payment ID: ${data.razorpay_payment_id}`,
+      );
+    }
+
+    return {
+      success: true,
+      status: 'SUCCESS',
+      invoiceId: verifyResult.invoiceId,
+      invoice,
+      transactionId: data.razorpay_payment_id,
+      alreadyProcessed: !!verifyResult.alreadyProcessed,
+      message: verifyResult.message,
+    };
+  }
+
+  /**
+   * Check Razorpay order/payment-link status for parent portal fallback verification.
+   */
+  async checkRazorpayStatus(
+    userId: string,
+    studentId: string,
+    data: {
+      orderId?: string;
+      paymentLinkId?: string;
+      opportunityId?: string;
+      items?: { oliId: string; productId: string; amount: number }[];
+    },
+  ) {
+    const student = await this.verifyOwnership(userId, studentId);
+    const statusResult = await this.billingService.checkRazorpayOrderStatus(
+      student.tenantId,
+      data.orderId,
+      data.paymentLinkId,
+      student.id,
+      data.opportunityId,
+      data.items,
+    );
+
+    if ((statusResult as any)?.isPaid && (statusResult as any)?.invoiceId) {
+      this.invalidateCache(userId);
+      const invoice = await this.prisma.invoice.findUnique({
+        where: { id: (statusResult as any).invoiceId },
+        include: { invoiceItems: true },
+      });
+      return {
+        ...statusResult,
+        success: true,
+        status: 'SUCCESS',
+        invoice,
+      };
+    }
+
+    return statusResult;
   }
 
   async getTimetable(userId: string, studentId: string) {

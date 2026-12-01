@@ -419,6 +419,18 @@ export default function EduTrackMobileApp() {
       await Linking.openURL(url);
     } catch (err) {
       console.warn('Failed to open external URL:', url, err);
+      // Handle Android intent:// URLs (used by Razorpay Checkout for UPI apps)
+      if (url.startsWith('intent://')) {
+        const schemeMatch = url.match(/;scheme=([^;]+);/);
+        const scheme = schemeMatch ? schemeMatch[1] : 'upi';
+        const beforeIntent = url.split('#Intent')[0];
+        const rewrittenUrl = beforeIntent.replace(/^intent:\/\//, `${scheme}://`);
+        Linking.openURL(rewrittenUrl).catch((intentErr) =>
+          console.warn('Failed to open parsed intent URL:', rewrittenUrl, intentErr)
+        );
+        return;
+      }
+
       // If a specific UPI app scheme (e.g. phonepe://, gpay://) is not installed, fall back to generic upi://
       const queryIndex = url.indexOf('?');
       const derivedFallback =

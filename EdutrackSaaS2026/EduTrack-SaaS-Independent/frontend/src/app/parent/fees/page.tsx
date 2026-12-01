@@ -73,6 +73,9 @@ export default function FeesPage() {
       });
       if (res?.data) {
         setFeesData(res.data);
+        if (res.data?.paymentDetails?.razorpayEnabled && res.data?.paymentDetails?.razorpayKeyId) {
+          setPaymentMethod((prev) => (prev === 'PHONEPE' ? 'RAZORPAY' : prev));
+        }
       }
       setItemPayAmounts(new Map());
       setItemErrors(new Map());
@@ -237,7 +240,22 @@ export default function FeesPage() {
     }
   };
 
-  // Step 1: Create Payment Order & Transition to Verification Step
+  // Helper to dynamically load Razorpay Checkout SDK
+  const loadRazorpayScript = (): Promise<boolean> => {
+    return new Promise((resolve) => {
+      if (typeof window === 'undefined') return resolve(false);
+      if ((window as any).Razorpay) return resolve(true);
+
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.async = true;
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.body.appendChild(script);
+    });
+  };
+
+  // Step 1: Create Payment Order & Launch Razorpay / UPI Flow
   const handleInitiatePayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedChild || !activeInvoice) return;
@@ -259,6 +277,131 @@ export default function FeesPage() {
     setPayLoading(true);
     setPaymentState('INITIATING');
     setMessage('');
+
+    // ── RAZORPAY SCHOOL TENANT CHECKOUT FLOW ──
+    if (paymentMethod === 'RAZORPAY') {
+      try {
+        const isLoaded = await loadRazorpayScript();
+        if (!isLoaded) {
+          setPaymentState('FAILED');
+          setMessage('Could not load Razorpay Checkout SDK. Please check your internet connection.');
+          setPayLoading(false);
+          return;
+        }
+
+        const orderRes = await api.post(
+          `/parent-portal/children/${selectedChild.id}/payments/razorpay/create-order`,
+          {
+            opportunityId: activeInvoice.opportunityId,
+            itemAmounts,
+          }
+        );
+
+        const orderData = orderRes.data;
+        if (!orderData?.orderId || !orderData?.keyId) {
+          throw new Error(orderData?.message || 'Failed to initialize school Razorpay order.');
+        }
+
+        setOrderInfo({
+          orderId: orderData.orderId,
+          transactionId: orderData.paymentLinkId || orderData.orderId,
+        });
+        setPaymentState('PENDING');
+
+        const rawContact = orderData.parentPhone || '';
+        const cleanDigits = String(rawContact).replace(/[^0-9]/g, '');
+        const validContact = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : '';
+
+        const options = {
+          key: orderData.keyId,
+          amount: orderData.amountPaise,
+          currency: orderData.currency || 'INR',
+          name: orderData.schoolName || schoolName || 'CS EduTrack',
+          description: `Fee Payment - ${orderData.studentName || selectedChild.name}${orderData.className ? ` (${orderData.className})` : ''}`,
+          order_id: orderData.orderId,
+          prefill: {
+            name: orderData.studentName || selectedChild.name,
+            contact: validContact,
+          },
+          retry: {
+            enabled: true,
+            max_count: 4,
+          },
+          theme: {
+            color: '#2E5BFF',
+          },
+          modal: {
+            ondismiss: () => {
+              setPayLoading(false);
+              setPaymentState('IDLE');
+            },
+          },
+          handler: async (response: {
+            razorpay_payment_id: string;
+            razorpay_order_id: string;
+            razorpay_signature: string;
+          }) => {
+            setPayLoading(true);
+            setPaymentState('PROCESSING');
+            try {
+              const verifyRes = await api.post(
+                `/parent-portal/children/${selectedChild.id}/payments/razorpay/verify`,
+                {
+                  opportunityId: orderData.opportunityId,
+                  items: orderData.items,
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_signature: response.razorpay_signature,
+                }
+              );
+
+              if (verifyRes.data?.success || verifyRes.data?.status === 'SUCCESS') {
+                setPaymentState('SUCCESS');
+                setMessage(verifyRes.data?.message || 'Razorpay payment verified and credited successfully!');
+                dispatchSchoolSetupUpdated();
+                await fetchFees(selectedChild.id);
+
+                setTimeout(() => {
+                  if (verifyRes.data?.invoice) {
+                    setViewingReceipt(verifyRes.data.invoice);
+                  }
+                  setActiveInvoice(null);
+                  setCheckoutStep('SELECT');
+                  setUtrNumber('');
+                  setPaymentState('IDLE');
+                  setOrderInfo(null);
+                  setMessage('');
+                  setPayLoading(false);
+                }, 1000);
+              } else {
+                setPaymentState('FAILED');
+                setMessage(verifyRes.data?.message || 'Razorpay payment verification failed.');
+                setPayLoading(false);
+              }
+            } catch (verifyErr: any) {
+              console.error('Razorpay verification failed:', verifyErr);
+              setPaymentState('FAILED');
+              setMessage(verifyErr.response?.data?.message || 'Payment verification failed. Please contact school admin.');
+              setPayLoading(false);
+            }
+          },
+        };
+
+        const rzp = new (window as any).Razorpay(options);
+        rzp.on('payment.failed', (failResp: any) => {
+          setPaymentState('FAILED');
+          setMessage(failResp?.error?.description || 'Razorpay payment failed. Please try again.');
+          setPayLoading(false);
+        });
+        rzp.open();
+      } catch (err: any) {
+        console.error('Failed to initiate Razorpay order:', err);
+        setPaymentState('FAILED');
+        setMessage(err.response?.data?.message || err.message || 'Razorpay payment initiation failed.');
+        setPayLoading(false);
+      }
+      return;
+    }
 
     try {
       const res = await api.post(
@@ -917,6 +1060,28 @@ export default function FeesPage() {
                 {/* Payment Method */}
                 <div className="space-y-2">
                   <label className="text-xs font-bold text-slate-700">Select Payment Method</label>
+                  {paymentDetails?.razorpayEnabled && paymentDetails?.razorpayKeyId && (
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('RAZORPAY')}
+                      className={`w-full p-3.5 rounded-2xl border text-xs font-bold flex items-center justify-between transition-all cursor-pointer ${
+                        paymentMethod === 'RAZORPAY'
+                          ? 'border-[#2E5BFF] bg-blue-50/70 text-[#2E5BFF] shadow-xs'
+                          : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <span className="text-base">💳</span>
+                        <span className="text-left">
+                          <span className="block">Razorpay Online Gateway</span>
+                          <span className="block text-[10px] font-medium text-slate-500">UPI, PhonePe, GPay, Cards &amp; NetBanking</span>
+                        </span>
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">
+                        Instant
+                      </span>
+                    </button>
+                  )}
                   <div className="grid grid-cols-2 gap-2">
                     {[
                       { id: 'GPAY', label: 'Google Pay', icon: '💳' },
@@ -939,7 +1104,7 @@ export default function FeesPage() {
                       </button>
                     ))}
                   </div>
-                  {targetUpiId && paymentMethod !== 'BANK' && (
+                  {targetUpiId && paymentMethod !== 'BANK' && paymentMethod !== 'RAZORPAY' && (
                     <div className="p-2.5 bg-blue-50/50 border border-blue-100/60 rounded-xl text-[11px] text-slate-600 flex items-center justify-between">
                       <span className="font-semibold text-slate-500">Destination UPI:</span>
                       <span className="font-mono font-bold text-blue-700">{targetUpiId}</span>

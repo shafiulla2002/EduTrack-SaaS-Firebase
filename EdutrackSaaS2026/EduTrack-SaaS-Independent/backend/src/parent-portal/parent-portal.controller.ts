@@ -91,6 +91,33 @@ export class ParentPortalController {
     return this.portalService.verifyPayment(req.user.sub, studentId, data);
   }
 
+  @Post('children/:studentId/payments/razorpay/create-order')
+  async createRazorpayOrder(
+    @Req() req: any,
+    @Param('studentId') studentId: string,
+    @Body() data: any,
+  ) {
+    return this.portalService.createRazorpayOrder(req.user.sub, studentId, data);
+  }
+
+  @Post('children/:studentId/payments/razorpay/verify')
+  async verifyRazorpayPayment(
+    @Req() req: any,
+    @Param('studentId') studentId: string,
+    @Body() data: any,
+  ) {
+    return this.portalService.verifyRazorpayPayment(req.user.sub, studentId, data);
+  }
+
+  @Post('children/:studentId/payments/razorpay/check-status')
+  async checkRazorpayStatus(
+    @Req() req: any,
+    @Param('studentId') studentId: string,
+    @Body() data: any,
+  ) {
+    return this.portalService.checkRazorpayStatus(req.user.sub, studentId, data);
+  }
+
   @Post('children/:studentId/invoices/:invoiceId/pay')
   async payInvoice(
     @Req() req: any,
