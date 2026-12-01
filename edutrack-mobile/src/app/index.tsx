@@ -131,10 +131,30 @@ const INJECTED_STABILIZING_JS = `
 export default function EduTrackMobileApp() {
   const [pushCleanup, setPushCleanup] = useState<(() => void) | null>(null);
   const webViewRef = useRef<WebView>(null);
+  const loadingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [canGoBack, setCanGoBack] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
   const [initialUrl, setInitialUrl] = useState<string | null>(null);
+
+  // Safety timeout so the fullscreen loading overlay can never get stuck indefinitely
+  useEffect(() => {
+    if (isLoading) {
+      if (loadingTimeoutRef.current) clearTimeout(loadingTimeoutRef.current);
+      loadingTimeoutRef.current = setTimeout(() => {
+        setIsLoading(false);
+      }, 8000);
+    } else if (loadingTimeoutRef.current) {
+      clearTimeout(loadingTimeoutRef.current);
+      loadingTimeoutRef.current = null;
+    }
+    return () => {
+      if (loadingTimeoutRef.current) {
+        clearTimeout(loadingTimeoutRef.current);
+        loadingTimeoutRef.current = null;
+      }
+    };
+  }, [isLoading]);
 
   // 1. Restore Persistent Session URL on Launch
   useEffect(() => {
@@ -308,6 +328,8 @@ export default function EduTrackMobileApp() {
       } else if (data?.type === 'EDUTRACK_REQUEST_CAMERA') {
         console.log('[CAMERA_BRIDGE] Received camera permission request from Teacher Portal');
         await ensureCameraPermission();
+      } else if (data?.type === 'EDUTRACK_OPEN_UPI' && typeof data.url === 'string') {
+        openExternalUrl(data.url, data.fallbackUrl);
       } else if (data?.type === 'EDUTRACK_LOGOUT') {
         console.log('[AUTH_BRIDGE] User logged out, cleaning up device push tokens and badge');
         await unregisterPushTokenFromBackend(data.token);
@@ -392,28 +414,59 @@ export default function EduTrackMobileApp() {
     }
   };
 
-  const handleShouldStartLoad = (request: { url: string }) => {
-    const url = request.url;
+  const openExternalUrl = async (url: string, fallbackUrl?: string) => {
+    try {
+      await Linking.openURL(url);
+    } catch (err) {
+      console.warn('Failed to open external URL:', url, err);
+      // If a specific UPI app scheme (e.g. phonepe://, gpay://) is not installed, fall back to generic upi://
+      const queryIndex = url.indexOf('?');
+      const derivedFallback =
+        fallbackUrl ||
+        (queryIndex !== -1 &&
+        (url.startsWith('phonepe://') ||
+          url.startsWith('gpay://') ||
+          url.startsWith('tez://') ||
+          url.startsWith('paytmmp://'))
+          ? `upi://pay${url.slice(queryIndex)}`
+          : undefined);
 
+      if (derivedFallback) {
+        Linking.openURL(derivedFallback).catch((fallbackErr) =>
+          console.warn('Failed to open fallback UPI URL:', derivedFallback, fallbackErr)
+        );
+      }
+    }
+  };
+
+  const handleShouldStartLoad = (request: { url: string }) => {
+    const url = request.url || '';
+    const lowerUrl = url.toLowerCase();
+
+    // Allow standard web and internal browser protocols inside WebView
     if (
-      url.startsWith('tel:') ||
-      url.startsWith('mailto:') ||
-      url.startsWith('whatsapp:') ||
-      url.startsWith('intent:')
+      lowerUrl.startsWith('http://') ||
+      lowerUrl.startsWith('https://') ||
+      lowerUrl.startsWith('about:') ||
+      lowerUrl.startsWith('data:') ||
+      lowerUrl.startsWith('blob:') ||
+      lowerUrl.startsWith('javascript:')
     ) {
-      Linking.openURL(url).catch((err) =>
-        console.warn('Failed to open external URL:', err)
-      );
-      return false;
+      return true;
     }
 
-    return true;
+    // Intercept UPI payment intents (upi://, phonepe://, gpay://, tez://, paytmmp://, bhim://, etc.)
+    // and external app schemes (tel:, mailto:, whatsapp:, intent:) so WebView never tries to load them.
+    openExternalUrl(url);
+    return false;
   };
 
   const handleRetry = () => {
     setHasError(false);
     setIsLoading(true);
-    webViewRef.current?.reload();
+    if (webViewRef.current) {
+      webViewRef.current.reload();
+    }
   };
 
   if (!initialUrl) {
@@ -428,47 +481,62 @@ export default function EduTrackMobileApp() {
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
       <View style={styles.container}>
-        {!hasError ? (
-          <WebView
-            ref={webViewRef}
-            source={{ uri: initialUrl }}
-            style={styles.webview}
-            javaScriptEnabled={true}
-            domStorageEnabled={true}
-            thirdPartyCookiesEnabled={true}
-            sharedCookiesEnabled={true}
-            allowFileAccess={true}
-            allowsInlineMediaPlayback={true}
-            mediaPlaybackRequiresUserAction={false}
-            mediaCapturePermissionGrantType="grant"
-            geolocationEnabled={true}
-            pullToRefreshEnabled={true}
-            showsVerticalScrollIndicator={false}
-            showsHorizontalScrollIndicator={false}
-            overScrollMode="never"
-            bounces={false}
-            scrollEnabled={true}
-            injectedJavaScript={INJECTED_STABILIZING_JS}
-            injectedJavaScriptBeforeContentLoaded={INJECTED_STABILIZING_JS}
-            originWhitelist={['*']}
-            onNavigationStateChange={handleNavigationStateChange}
-            onShouldStartLoadWithRequest={handleShouldStartLoad}
-            onMessage={handleMessage}
-            onLoadStart={() => setHasError(false)}
-            onLoadEnd={() => setIsLoading(false)}
-            onError={() => {
+        <WebView
+          ref={webViewRef}
+          source={{ uri: initialUrl }}
+          style={styles.webview}
+          javaScriptEnabled={true}
+          domStorageEnabled={true}
+          thirdPartyCookiesEnabled={true}
+          sharedCookiesEnabled={true}
+          allowFileAccess={true}
+          allowsInlineMediaPlayback={true}
+          mediaPlaybackRequiresUserAction={false}
+          mediaCapturePermissionGrantType="grant"
+          geolocationEnabled={true}
+          pullToRefreshEnabled={true}
+          showsVerticalScrollIndicator={false}
+          showsHorizontalScrollIndicator={false}
+          overScrollMode="never"
+          bounces={false}
+          scrollEnabled={true}
+          injectedJavaScript={INJECTED_STABILIZING_JS}
+          injectedJavaScriptBeforeContentLoaded={INJECTED_STABILIZING_JS}
+          originWhitelist={['*']}
+          onNavigationStateChange={handleNavigationStateChange}
+          onShouldStartLoadWithRequest={handleShouldStartLoad}
+          onMessage={handleMessage}
+          onLoadStart={() => setHasError(false)}
+          onLoadProgress={({ nativeEvent }) => {
+            if (nativeEvent.progress >= 0.85) {
+              setIsLoading(false);
+            }
+          }}
+          onLoadEnd={() => setIsLoading(false)}
+          onError={(syntheticEvent) => {
+            const { url, description } = syntheticEvent.nativeEvent || {};
+            const lowerUrl = (url || '').toLowerCase();
+            // Never show the network error screen for external app/UPI schemes
+            if (
+              description?.includes('ERR_UNKNOWN_URL_SCHEME') ||
+              (lowerUrl && !lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://'))
+            ) {
+              return;
+            }
+            setIsLoading(false);
+            setHasError(true);
+          }}
+          onHttpError={(syntheticEvent) => {
+            const { statusCode, url } = syntheticEvent.nativeEvent || {};
+            const isMainAppUrl = !url || url.startsWith(PRODUCTION_WEB_URL);
+            if (statusCode >= 500 && isMainAppUrl) {
               setIsLoading(false);
               setHasError(true);
-            }}
-            onHttpError={(syntheticEvent) => {
-              const { statusCode } = syntheticEvent.nativeEvent;
-              if (statusCode >= 500) {
-                setIsLoading(false);
-                setHasError(true);
-              }
-            }}
-          />
-        ) : (
+            }
+          }}
+        />
+
+        {hasError && (
           <View style={styles.errorContainer}>
             <Text style={styles.errorTitle}>Unable to connect to EduTrack.</Text>
             <Text style={styles.errorMessage}>
@@ -518,11 +586,12 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   errorContainer: {
-    flex: 1,
+    ...StyleSheet.absoluteFill,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 24,
     backgroundColor: '#020617',
+    zIndex: 20,
   },
   errorTitle: {
     color: '#f87171',

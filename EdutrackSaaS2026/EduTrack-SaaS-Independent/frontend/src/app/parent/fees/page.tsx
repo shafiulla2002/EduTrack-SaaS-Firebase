@@ -214,19 +214,23 @@ export default function FeesPage() {
   // Trigger Native UPI App Launch on Mobile
   const handleLaunchUpiApp = () => {
     if (!upiIntentUrl) return;
+    const appSpecificUrl =
+      paymentMethod === 'PHONEPE'
+        ? `phonepe://pay?pa=${encodeURIComponent(targetUpiId)}&pn=${encodeURIComponent(schoolName)}&am=${selectedTotal}&tn=${encodeURIComponent('Fee ' + (selectedChild?.name || 'Student'))}&cu=INR`
+        : paymentMethod === 'GPAY'
+        ? `gpay://upi/pay?pa=${encodeURIComponent(targetUpiId)}&pn=${encodeURIComponent(schoolName)}&am=${selectedTotal}&tn=${encodeURIComponent('Fee ' + (selectedChild?.name || 'Student'))}&cu=INR`
+        : upiIntentUrl;
+
     try {
-      if (paymentMethod === 'PHONEPE') {
-        window.location.href = `phonepe://pay?pa=${encodeURIComponent(targetUpiId)}&pn=${encodeURIComponent(schoolName)}&am=${selectedTotal}&tn=${encodeURIComponent('Fee ' + (selectedChild?.name || 'Student'))}&cu=INR`;
+      const launchedAt = Date.now();
+      window.location.href = appSpecificUrl;
+      if (appSpecificUrl !== upiIntentUrl) {
         setTimeout(() => {
-          window.location.href = upiIntentUrl;
+          // Only fall back to generic upi:// if the app did not already switch to background
+          if (!document.hidden && Date.now() - launchedAt < 2000) {
+            window.location.href = upiIntentUrl;
+          }
         }, 800);
-      } else if (paymentMethod === 'GPAY') {
-        window.location.href = `gpay://upi/pay?pa=${encodeURIComponent(targetUpiId)}&pn=${encodeURIComponent(schoolName)}&am=${selectedTotal}&tn=${encodeURIComponent('Fee ' + (selectedChild?.name || 'Student'))}&cu=INR`;
-        setTimeout(() => {
-          window.location.href = upiIntentUrl;
-        }, 800);
-      } else {
-        window.location.href = upiIntentUrl;
       }
     } catch {
       window.location.href = upiIntentUrl;
